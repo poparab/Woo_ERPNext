@@ -3385,6 +3385,8 @@ def _apply_delivery_promotion_audit(inv, decision: dict[str, Any]) -> None:
         f"[DELIVERY PROMO] {decision['rule_name']} | "
         f"merchandise_subtotal={float(decision.get('merchandise_subtotal', 0) or 0):.2f}"
     )
+    if float(decision.get("promo_discount", 0) or 0) > 0:
+        marker += f" net_of_codes={float(decision.get('threshold_subtotal', 0) or 0):.2f}"
     existing = (getattr(inv, "remarks", "") or "").strip()
     if marker in existing:
         return
@@ -3428,12 +3430,23 @@ def _resolve_delivery_promotion(
     pos_profile_name: str | None = None,
     channel: str = "woo",
     is_pickup: bool = False,
+    promo_discount: float = 0.0,
 ) -> dict[str, Any]:
+    merchandise_subtotal = _get_invoice_merchandise_subtotal(inv)
+    try:
+        promo_discount = max(float(promo_discount or 0), 0.0)
+    except Exception:
+        promo_discount = 0.0
+    # Coupon / code discounts must not count toward a free-delivery threshold
+    # (same as the website's free_shipping min amount, ignore_discounts = no).
+    threshold_subtotal = round(max(merchandise_subtotal - promo_discount, 0.0), 2)
     decision = {
         "matched": False,
         "rule_name": None,
         "rule_type": None,
-        "merchandise_subtotal": _get_invoice_merchandise_subtotal(inv),
+        "merchandise_subtotal": merchandise_subtotal,
+        "promo_discount": promo_discount,
+        "threshold_subtotal": threshold_subtotal,
         "item_qty": _get_invoice_item_qty(inv),
         "suppress_shipping_income": False,
         "suppress_legacy_delivery_charges": False,
@@ -3496,7 +3509,7 @@ def _resolve_delivery_promotion(
             minimum_value = float(getattr(rule, "minimum_item_qty", 0) or 0)
             maximum_value = None
         else:
-            metric_value = decision["merchandise_subtotal"]
+            metric_value = decision["threshold_subtotal"]
             minimum_value = float(getattr(rule, "minimum_threshold", 0) or 0)
             maximum_value = getattr(rule, "maximum_threshold", None)
             maximum_value = float(maximum_value or 0) if maximum_value not in (None, "") else None
@@ -3810,6 +3823,7 @@ def _resolve_delivery_charge_policy(
     pos_profile_name: str | None = None,
     channel: str = "woo",
     source_had_no_shipping: bool = False,
+    promo_discount: float = 0.0,
 ) -> dict[str, Any]:
     if has_free_shipping_bundle:
         return {
@@ -3850,6 +3864,7 @@ def _resolve_delivery_charge_policy(
                 customer_name=customer_name,
                 pos_profile_name=pos_profile_name,
                 channel=channel,
+                promo_discount=promo_discount,
             )
         except Exception:
             promotion = None
@@ -3897,6 +3912,7 @@ def _apply_delivery_charge_policy(
     pos_profile_name: str | None = None,
     channel: str = "woo",
     source_had_no_shipping: bool = False,
+    promo_discount: float = 0.0,
 ) -> dict[str, Any]:
     before_rows = _get_delivery_charge_rows(inv)
     decision = _resolve_delivery_charge_policy(
@@ -3908,6 +3924,7 @@ def _apply_delivery_charge_policy(
         pos_profile_name=pos_profile_name,
         channel=channel,
         source_had_no_shipping=source_had_no_shipping,
+        promo_discount=promo_discount,
     )
 
     posted_account = _posted_delivery_charge_account(inv)
@@ -4137,6 +4154,23 @@ def _woo_noncoupon_discount_total(order: dict) -> float:
         if amount < 0:
             total += -amount
     return round(total, 2)
+
+
+def _woo_discount_for_delivery_threshold(order: dict | None) -> float:
+    """Discount the invoice will carry from this Woo payload, for the free-delivery
+    threshold. Mirrors the create/update wiring: coupon present -> Woo's
+    ``discount_total``; otherwise the coupon-less B2B discount. Never raises.
+    """
+    try:
+        if not isinstance(order, dict):
+            return 0.0
+        coupon_lines = order.get("coupon_lines") or []
+        codes = [str(c.get("code")).strip() for c in coupon_lines if isinstance(c, dict) and c.get("code")]
+        if codes:
+            return max(float(order.get("discount_total") or 0), 0.0)
+        return max(float(_woo_noncoupon_discount_total(order)), 0.0)
+    except Exception:
+        return 0.0
 
 
 def _apply_noncoupon_woo_discount(inv, order: dict, *, woo_id: int) -> float:
@@ -6251,6 +6285,7 @@ def _process_order_phase1(order: dict, settings, allow_update: bool = True, is_h
                         customer_name=customer,
                         pos_profile_name=pos_profile,
                         channel="woo",
+                        promo_discount=_woo_discount_for_delivery_threshold(order),
                     )
                 except Exception:
                     pass
@@ -6467,6 +6502,7 @@ def _process_order_phase1(order: dict, settings, allow_update: bool = True, is_h
                     customer_name=customer,
                     pos_profile_name=pos_profile,
                     channel="woo",
+                    promo_discount=_woo_discount_for_delivery_threshold(order),
                     **delivery_policy_overrides,
                 )
             except Exception:
