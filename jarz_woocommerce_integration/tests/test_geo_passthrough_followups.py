@@ -190,6 +190,16 @@ class TestBillingFallback(unittest.TestCase):
         self.assertEqual(calls["ADDR-B"], {})
         self.assertEqual(calls["ADDR-S"], {"fill_only": True})
 
+    def test_apply_order_pins_fill_only_covers_both_writes(self):
+        order = _order(billing=_billing_with(LINK_CAIRO), shipping=_ship_with())
+        with patch.object(gp, "apply_geo_pin", return_value=True) as apply_pin:
+            gp.apply_order_pins(
+                order, billing_address="ADDR-B", shipping_address="ADDR-S", fill_only=True
+            )
+        calls = {call.args[0]: call.kwargs for call in apply_pin.call_args_list}
+        self.assertEqual(calls["ADDR-B"], {"fill_only": True})
+        self.assertEqual(calls["ADDR-S"], {"fill_only": True})
+
     def test_apply_order_pins_same_address_is_not_fill_only(self):
         order = _order(billing=_billing_with(LINK_CAIRO), shipping=_ship_with())
         with patch.object(gp, "apply_geo_pin", return_value=True) as apply_pin:

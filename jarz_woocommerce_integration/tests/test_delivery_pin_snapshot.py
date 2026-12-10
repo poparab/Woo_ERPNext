@@ -475,17 +475,60 @@ class TestUnchangedBranchRefreshesThePin(unittest.TestCase):
             order, billing_address="ADDR-B", shipping_address="ADDR-S"
         )
 
-    def test_backfill_of_an_empty_snapshot_leaves_the_address_alone(self):
-        """The Address already got this pin at first sync; re-applying an old
-        order's pin could roll it back over a newer order's pin."""
-        order = _order(meta=_dpn_meta())
-        apply_pins = MagicMock()
-        with _snapshot_db(_stored()) as (writes, _comments), \
+    def test_first_pin_on_an_empty_snapshot_fills_the_address_fill_only(self):
+        """Woo 23518: the customer pinned through DropPin's tracking link after
+        the order synced. The Address must get the pin, or the OFD pin gate
+        refuses an order whose card shows a pin. Fill-only, so an old invoice's
+        backfill can never roll a pinned Address back over a newer pin."""
+        order = _order(meta=_dpn_meta(pin_source="customer_link"))
+        apply_pins = MagicMock(return_value={"billing_applied": False, "shipping_applied": True})
+        address_row = {"customer_address": "ADDR-B", "shipping_address_name": "ADDR-S"}
+        with _snapshot_db(_stored(), address_row=address_row) as (writes, _comments), \
              patch.object(geo_passthrough, "apply_order_pins", apply_pins):
             result = geo_passthrough.refresh_invoice_pins(order, "SINV-1")
-        self.assertTrue(result["snapshot_written"])
+        self.assertEqual(result, {"snapshot_written": True, "address_refreshed": True})
+        self.assertEqual(len(writes), 1)
+        apply_pins.assert_called_once_with(
+            order, billing_address="ADDR-B", shipping_address="ADDR-S", fill_only=True
+        )
+
+    def test_late_pin_reaching_a_changed_order_fills_the_address(self):
+        """Same late pin, arriving on a poll where the order itself also changed
+        (status), so it goes through apply_invoice_pin_snapshot instead."""
+        order = _order(meta=_dpn_meta(pin_source="customer_link"))
+        apply_pins = MagicMock(return_value={"billing_applied": True, "shipping_applied": False})
+        address_row = {"customer_address": "ADDR-B", "shipping_address_name": "ADDR-B"}
+        with _snapshot_db(_stored(), address_row=address_row) as (writes, _comments), \
+             patch.object(geo_passthrough, "apply_order_pins", apply_pins):
+            self.assertTrue(geo_passthrough.apply_invoice_pin_snapshot(order, "SINV-1"))
+        self.assertEqual(len(writes), 1)
+        apply_pins.assert_called_once_with(
+            order, billing_address="ADDR-B", shipping_address="ADDR-B", fill_only=True
+        )
+
+    def test_moved_pin_through_the_snapshot_writer_does_not_touch_the_address(self):
+        order = _order(meta=_dpn_meta(pin_source="customer_checkout"))
+        apply_pins = MagicMock()
+        with _snapshot_db(_stored(29.9, 31.1, "customer_checkout", "")) as (writes, _comments), \
+             patch.object(geo_passthrough, "apply_order_pins", apply_pins):
+            self.assertTrue(geo_passthrough.apply_invoice_pin_snapshot(order, "SINV-1"))
         self.assertEqual(len(writes), 1)
         apply_pins.assert_not_called()
+
+    def test_flag_only_snapshot_does_not_fill_the_address(self):
+        order = _order(meta=_dpn_meta(lat="48.8566", lng="2.3522"))
+        apply_pins = MagicMock()
+        with _snapshot_db(_stored()) as (_writes, _comments), \
+             patch.object(geo_passthrough, "apply_order_pins", apply_pins):
+            geo_passthrough.apply_invoice_pin_snapshot(order, "SINV-1")
+        apply_pins.assert_not_called()
+
+    def test_address_fill_failure_never_breaks_the_snapshot(self):
+        order = _order(meta=_dpn_meta())
+        with _snapshot_db(_stored()) as (writes, _comments), \
+             patch.object(geo_passthrough, "apply_order_pins", side_effect=Exception("boom")):
+            self.assertTrue(geo_passthrough.apply_invoice_pin_snapshot(order, "SINV-1"))
+        self.assertEqual(len(writes), 1)
 
     def test_identical_pin_writes_nothing(self):
         order = _order(meta=_dpn_meta())

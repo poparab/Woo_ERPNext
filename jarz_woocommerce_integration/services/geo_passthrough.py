@@ -1447,11 +1447,13 @@ def apply_order_pins(
     billing_address: Optional[str] = None,
     shipping_address: Optional[str] = None,
     protect_pos_link: bool = False,
+    fill_only: bool = False,
 ) -> dict[str, Any]:
     """Apply a Woo order's pins to already-resolved Address names.
 
     A shipping pin borrowed from billing (see :func:`resolve_order_pins_ex`) is
     written ``fill_only``; ``protect_pos_link`` is passed through to every write.
+    ``fill_only=True`` makes every write fill-only (only an Address with no pin).
     """
     billing_pin, shipping_pin, shipping_from_billing = resolve_order_pins_ex(order)
     result: dict[str, Any] = {
@@ -1464,14 +1466,14 @@ def apply_order_pins(
     }
     if billing_address and billing_pin:
         result["billing_applied"] = _apply_pin_kwargs(
-            billing_address, billing_pin, protect_pos_link=protect_pos_link
+            billing_address, billing_pin, protect_pos_link=protect_pos_link, fill_only=fill_only
         )
     if shipping_address and shipping_pin:
         result["shipping_applied"] = _apply_pin_kwargs(
             shipping_address,
             shipping_pin,
             protect_pos_link=protect_pos_link,
-            fill_only=shipping_from_billing and shipping_address != billing_address,
+            fill_only=fill_only or (shipping_from_billing and shipping_address != billing_address),
         )
     return result
 
@@ -1758,8 +1760,58 @@ def apply_invoice_pin_snapshot(order: Any, invoice_name: Any) -> bool:
     bilingual Comment is added to the invoice for the dispatcher. Returns True
     when something was written. No-op (False) when the fields do not exist yet.
     Never raises.
+
+    When this write gives the invoice its FIRST pin, the invoice's Addresses get
+    it too, fill-only: see :func:`_fill_addresses_with_first_pin`.
     """
-    return bool(_write_invoice_pin_snapshot(order, invoice_name).get("written"))
+    outcome = _write_invoice_pin_snapshot(order, invoice_name)
+    _fill_addresses_with_first_pin(order, invoice_name, outcome)
+    return bool(outcome.get("written"))
+
+
+def _fill_addresses_with_first_pin(order: Any, invoice_name: Any, outcome: dict[str, Any]) -> bool:
+    """Copy a pin the invoice just received for the first time onto its Addresses.
+
+    A customer often drops the pin AFTER checkout, through DropPin's tracking
+    link (``_dpn_pin_source`` = ``customer_link``), by which time the order has
+    already synced without one. The next poll wrote the pin onto the invoice
+    snapshot only, so the Address stayed pinless and the Out-for-Delivery pin
+    gate (which reads the Address) refused an order whose Kanban card showed a
+    pin. 162 of 614 pinned orders in the 30 days to 2026-12-10, Woo 23518 among
+    them.
+
+    Fill-only, so it can never move a pin an Address already carries -- not a
+    staff ``pos_link`` correction, not a newer order's pin. That is also what
+    keeps the old-invoice backfill safe: its Address got the pin at first sync.
+    Returns True when an Address now carries the pin. Never raises.
+    """
+    try:
+        if not outcome.get("written"):
+            return False
+        if _has_pin_coordinates(outcome.get("previous")):
+            return False
+        if not _has_pin_coordinates(outcome.get("current")):
+            return False
+        row = frappe.db.get_value(
+            "Sales Invoice",
+            invoice_name,
+            ["customer_address", "shipping_address_name"],
+            as_dict=True,
+        ) or {}
+        applied = apply_order_pins(
+            order,
+            billing_address=row.get("customer_address"),
+            shipping_address=row.get("shipping_address_name"),
+            fill_only=True,
+        )
+        return bool(applied.get("billing_applied") or applied.get("shipping_applied"))
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning({
+            "event": "woo_first_pin_address_fill_failed",
+            "invoice": invoice_name,
+            "error": str(exc),
+        })
+        return False
 
 
 def invoice_pin_snapshot_differs(order: Any, invoice_name: Any) -> bool:
@@ -1793,9 +1845,11 @@ def refresh_invoice_pins(order: Any, invoice_name: Any) -> dict[str, Any]:
 
     The Address is only moved when this order's pin was *edited* -- the stored
     snapshot held a different pin. An empty stored snapshot is the backfill of
-    an invoice that predates the snapshot fields: its Address already received
-    this pin when the order first synced, and re-applying it now could roll the
-    shared Address back over a newer order's pin. Never raises.
+    an invoice that predates the snapshot fields (its Address already received
+    this pin when the order first synced, and re-applying it could roll the
+    shared Address back over a newer order's pin) OR a pin the customer added
+    after checkout. Both get a fill-only write: an Address with no pin takes
+    it, a pinned one is never moved. Never raises.
     """
     result = {"snapshot_written": False, "address_refreshed": False}
     try:
@@ -1806,6 +1860,11 @@ def refresh_invoice_pins(order: Any, invoice_name: Any) -> dict[str, Any]:
         previous = outcome.get("previous") or {}
         current = outcome.get("current") or {}
         if _snapshot_is_empty(previous):
+            # First pin for this invoice: a late customer pin, or the backfill
+            # of an old invoice. Fill-only, never a move (see the helper).
+            result["address_refreshed"] = _fill_addresses_with_first_pin(
+                order, invoice_name, outcome
+            )
             return result
         new_lat = _stored_float(current.get(SI_PIN_LATITUDE_FIELD))
         new_lng = _stored_float(current.get(SI_PIN_LONGITUDE_FIELD))
