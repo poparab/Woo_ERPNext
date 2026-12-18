@@ -662,7 +662,13 @@ class TestOrderSyncDelivery(unittest.TestCase):
 
         assert items == []
         assert missing == [
-            {"name": "Jarz Sweet Six", "sku": "", "product_id": 123, "reason": "bundle_error"}
+            {
+                "name": "Jarz Sweet Six",
+                "sku": "",
+                "product_id": 123,
+                "reason": "bundle_error",
+                "error": "selection validation failed",
+            }
         ]
         assert bundle_context == {
             "bundle_codes": [],

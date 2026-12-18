@@ -228,6 +228,158 @@ def _build_customer_error_result(
     return result
 
 
+def _exception_text(exc: BaseException, limit: int = 300) -> str:
+    """One-line, HTML-free text of an exception, for a result dict or a log.
+
+    ``frappe.throw`` messages can carry markup; a Sync Event's JSON and an Error
+    Log title should not.
+    """
+    try:
+        text = str(exc) or exc.__class__.__name__
+        text = re.sub(r"<[^>]+>", "", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        return text[:limit]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _bundle_selection_gap(
+    line_items: list[dict],
+    parent_product_id: Any,
+    parent_line: dict | None,
+    parent_qty: int,
+    cache: "MigrationCache | None" = None,
+) -> list[dict]:
+    """Flavours the customer chose (``_woosb_ids``) that have no child line.
+
+    WooSB records the whole selection on the parent line, but it only writes a
+    child line for a pick it could actually add. Pick an out-of-stock flavour and
+    it is silently left off: the order bills the full bundle price for fewer jars
+    (Woo order 24129, 2026-12-18 — 4 flavours x 2 chosen, Tiramisu Large out of
+    stock, 6 jars on the lines, BundleProcessor refused "expected 8, received 6").
+
+    Returns ``[{"woo_id", "qty", "item_code"}]`` per missing pick; ``[]`` when
+    there is no selection string, nothing is missing, or anything goes wrong —
+    this is a diagnostic and must never take the order sync down.
+    """
+    try:
+        if not parent_line:
+            return []
+        raw = _get_line_meta_value(parent_line.get("meta_data"), "_woosb_ids")
+        if not raw:
+            return []
+        # Several instances of one bundle share child `_woosb_parent_id`, so a
+        # child cannot be attributed to one of them; don't guess.
+        if _count_bundle_parent_instances(line_items, parent_product_id) > 1:
+            return []
+
+        parent_pid = str(parent_product_id)
+        present: set[str] = set()
+        for li in line_items or []:
+            if str(_get_line_meta_value(li.get("meta_data"), "_woosb_parent_id") or "").strip() != parent_pid:
+                continue
+            if float(li.get("quantity") or 0) <= 0:
+                continue
+            for key in ("variation_id", "product_id"):
+                value = str(li.get(key) or "").strip()
+                if value and value != "0":
+                    present.add(value)
+        # No child lines at all: the payload simply doesn't carry them and the
+        # selection string IS the source — nothing was left off.
+        if not present:
+            return []
+
+        gap: list[dict] = []
+        for entry in _split_woosb_ids(raw):
+            parts = entry.split("/", 3)
+            if len(parts) < 3:
+                continue
+            child_id = str(parts[0] or "").strip()
+            if not child_id or child_id in present:
+                continue
+            try:
+                child_qty = int(float(parts[2] or 0))
+            except Exception:  # noqa: BLE001
+                child_qty = 0
+            per_bundle = child_qty // max(1, parent_qty) or child_qty
+            try:
+                item_code = _resolve_bundle_selection_item_code(child_id, cache=cache)
+            except Exception:  # noqa: BLE001
+                item_code = None
+            gap.append({"woo_id": child_id, "qty": per_bundle, "item_code": item_code})
+        return gap
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _describe_unmapped_items(missing: list[dict]) -> str:
+    """Human sentence for an ``unmapped_items`` refusal (Error Log / detail)."""
+    parts: list[str] = []
+    for entry in missing or []:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name") or entry.get("sku") or entry.get("product_id") or "?"
+        reason = entry.get("reason") or "no matching ERPNext item"
+        text = f"{name}: {reason}"
+        if entry.get("error"):
+            text += f" ({entry['error']})"
+        gap = entry.get("missing_from_order") or []
+        if gap:
+            picks = ", ".join(
+                f"{g.get('item_code') or 'Woo ' + str(g.get('woo_id'))} x{g.get('qty')}" for g in gap
+            )
+            text += (
+                f". Chosen by the customer but missing from the order lines "
+                f"(usually out of stock on Woo): {picks}"
+            )
+        parts.append(text)
+    return "; ".join(parts)[:1000]
+
+
+def _build_unmapped_items_result(woo_order_id: Any, missing: list[dict], order: dict | None = None) -> dict[str, Any]:
+    """Report an order refused because a line could not be turned into items.
+
+    Like ``_build_customer_error_result`` this is a **dropped order**: no Order
+    Map row, no Sales Invoice, nothing in the POS or Desk. Its Sync Event goes to
+    NeedsReview, which nobody watches — Woo order 24129 (2026-12-18, paid by
+    InstaPay) sat there four times as a bare ``unmapped_items``. So add a
+    readable ``detail`` and one Error Log per order per hour.
+
+    ``reason`` stays exactly ``unmapped_items``: the Sync Event review routing
+    keys off it.
+    """
+    result: dict[str, Any] = {
+        "status": "skipped",
+        "reason": "unmapped_items",
+        "details": missing,
+        "woo_order_id": woo_order_id,
+    }
+    detail = _describe_unmapped_items(missing)
+    if detail:
+        result["detail"] = detail
+
+    order = order or {}
+    _log_throttled_error(
+        key=f"unmapped_items:{woo_order_id}",
+        title=f"WooCommerce: order {woo_order_id} refused (unmapped items)",
+        message={
+            "woo_order_id": woo_order_id,
+            "woo_status": order.get("status"),
+            "total": order.get("total"),
+            "payment_method": order.get("payment_method_title") or order.get("payment_method"),
+            "detail": detail,
+            "details": missing,
+            "impact": (
+                "No Sales Invoice and no WooCommerce Order Map row were created. "
+                "The order is invisible to the POS and to Desk. Fix the order in "
+                "WooCommerce (e.g. replace an out-of-stock bundle flavour); saving "
+                "it there re-sends it automatically."
+            ),
+        },
+    )
+    return result
+
+
 def _normalize_woo_status(woo_status: Any) -> str:
     status = str(woo_status or "").strip().lower()
     if status.startswith("wc-"):
@@ -2742,9 +2894,21 @@ def _build_invoice_items(order: dict, price_list: str | None = None, cache: "Mig
                     items.append(filtered)
                 handled_parents.add(str(product_id))
                 continue  # done with this Woo line
-            except Exception:
-                # If bundle expansion fails, report as missing to skip safely
-                missing.append({"name": li.get("name"), "sku": sku, "product_id": product_id, "reason": "bundle_error"})
+            except Exception as exc:
+                # If bundle expansion fails, report as missing to skip safely —
+                # but keep WHY. Woo order 24129 (2026-12-18) was refused four
+                # times with nothing but "bundle_error": the real message
+                # ("expected 8 selection(s) from 'Large', received 6") and the
+                # cause (an out-of-stock flavour the customer picked that WooSB
+                # left off the order) were both thrown away.
+                entry = {"name": li.get("name"), "sku": sku, "product_id": product_id, "reason": "bundle_error"}
+                error_text = _exception_text(exc)
+                if error_text:
+                    entry["error"] = error_text
+                gap = _bundle_selection_gap(line_items, product_id, li, int(qty), cache=cache)
+                if gap:
+                    entry["missing_from_order"] = gap
+                missing.append(entry)
                 continue
 
         # 1b) Unregistered WOOSB parent — flag as missing rather than creating flat items
@@ -5719,7 +5883,7 @@ def _process_order_phase1(order: dict, settings, allow_update: bool = True, is_h
         is_historical=is_historical,
     )
     if missing:
-        return _unlock_order({"status": "skipped", "reason": "unmapped_items", "details": missing, "woo_order_id": woo_id}, lock, db_lock_key, db_lock_acquired)
+        return _unlock_order(_build_unmapped_items_result(woo_id, missing, order), lock, db_lock_key, db_lock_acquired)
     if not lines:
         return _unlock_order({"status": "skipped", "reason": "no_lines", "woo_order_id": woo_id}, lock, db_lock_key, db_lock_acquired)
 
